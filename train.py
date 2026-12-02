@@ -71,6 +71,36 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def log_episode_statistics(writer: SummaryWriter, infos: dict, global_step: int) -> None:
+    """Log episode returns for Gymnasium 1.x vector infos and older list-of-dicts."""
+    final_infos = infos.get("final_info")
+    if final_infos is None:
+        return
+
+    # Gymnasium >=1 vectorizes final_info into a dict of arrays.
+    if isinstance(final_infos, dict) and "episode" in final_infos:
+        episode = final_infos["episode"]
+        mask = np.asarray(final_infos.get("_episode", True), dtype=bool)
+        returns = np.asarray(episode["r"], dtype=np.float64)
+        lengths = np.asarray(episode["l"], dtype=np.float64)
+        for env_index, active in enumerate(mask):
+            if not active:
+                continue
+            episodic_return = float(returns[env_index])
+            episodic_length = float(lengths[env_index])
+            writer.add_scalar("charts/episodic_return", episodic_return, global_step)
+            writer.add_scalar("charts/episodic_length", episodic_length, global_step)
+            print(f"step={global_step}, return={episodic_return:.2f}")
+        return
+
+    # Older Gymnasium: list/tuple of per-env info dicts.
+    for info in final_infos:
+        if info is not None and "episode" in info:
+            writer.add_scalar("charts/episodic_return", info["episode"]["r"], global_step)
+            writer.add_scalar("charts/episodic_length", info["episode"]["l"], global_step)
+            print(f"step={global_step}, return={info['episode']['r']:.2f}")
+
+
 def get_final_observation_values(
     agent: MixPPOAgent,
     next_observations: torch.Tensor,
@@ -214,13 +244,7 @@ def main() -> None:
             )
             next_observation = next_obs_tensor
 
-            final_infos = infos.get("final_info")
-            if final_infos is not None:
-                for info in final_infos:
-                    if info is not None and "episode" in info:
-                        writer.add_scalar("charts/episodic_return", info["episode"]["r"], global_step)
-                        writer.add_scalar("charts/episodic_length", info["episode"]["l"], global_step)
-                        print(f"step={global_step}, return={info['episode']['r']:.2f}")
+            log_episode_statistics(writer, infos, global_step)
 
         advantages, returns = buffer.compute_returns_and_advantages(
             args.gamma, args.gae_lambda
