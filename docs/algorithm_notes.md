@@ -64,10 +64,31 @@ The TD residual uses a bootstrap mask that is zero only for true termination:
 
 The GAE recursion uses a trace mask that is zero at either termination or truncation, preventing the trace from crossing an auto-reset episode boundary. On time-limit truncation, V is evaluated on Gymnasium's final pre-reset observation.
 
-## 7. Follow-up experiments
+## 7. Observation and reward normalization
+
+Training defaults to CleanRL-style running observation normalization (with clipped
+observations) and return normalization for rewards. Evaluation freezes the saved
+`obs_rms` and does **not** normalize rewards, so reported returns stay in the
+environment's native scale.
+
+Disable with `--no-normalize-obs` / `--no-normalize-reward` when comparing against
+an unnormalized ablation. Checkpoint payloads store `obs_rms` whenever observation
+normalization was enabled.
+
+## 8. Baseline versus T-MGMM / historical script
+
+This package is a correctness baseline. It intentionally diverges from
+`ppo_continuous_action_multivar_gmm_inkl_ratio.py` and from a paper-faithful
+T-MGMM reproduction by omitting the ambiguous internal-KL term and the conditional
+entropy surrogate. Do not claim numerical reproduction of the IEEE Access T-MGMM
+results from this baseline alone. Reintroduce paper-specific regularizers on a
+dedicated ablation branch with estimator unit tests.
+
+## 9. Follow-up experiments
 
 1. Verify K=1 against a single multivariate Gaussian policy.
 2. Benchmark K=1/2/4/8/16 for wall-clock throughput and reward versus environment steps.
 3. Compare PyTorch distributions against a custom batched implementation only after profiling.
 4. Add a precisely defined internal regularizer as a separate ablation, with estimator tests.
 5. Compare diagonal, low-rank, and full covariance as separate experimental configurations.
+6. Make covariance state-conditioned once the state-independent baseline is stable.
