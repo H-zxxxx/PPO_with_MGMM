@@ -9,3 +9,4 @@ benchmarks/
 videos/
 *.pt
 *.pth
+MUJOCO_LOG.TXT
