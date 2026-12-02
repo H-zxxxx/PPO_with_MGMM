@@ -22,15 +22,19 @@ Python 3.10+ is recommended.
     # macOS/Linux: source .venv/bin/activate
     pip install -r requirements.txt
 
+For MuJoCo environments such as HalfCheetah, install the optional extra:
+
+    pip install -r requirements-mujoco.txt
+
 ## Train
 
 Small smoke test:
 
     python train.py --env-id Pendulum-v1 --total-timesteps 20000 --num-envs 1 --num-steps 256 --num-minibatches 4 --update-epochs 2 --num-components 2
 
-Longer run:
+Longer MuJoCo run:
 
-    python train.py --env-id HalfCheetah-v4 --total-timesteps 1000000 --num-envs 1 --num-steps 2048 --num-minibatches 32 --update-epochs 10 --num-components 4
+    python train.py --env-id HalfCheetah-v5 --total-timesteps 1000000 --num-envs 1 --num-steps 2048 --num-minibatches 32 --update-epochs 10 --num-components 4
 
 TensorBoard logs are written to runs/.
 
@@ -44,7 +48,7 @@ TensorBoard logs are written to runs/.
 - Initial component scale defaults to 0.5 in normalized action coordinates.
 - Exact GMM entropy is not approximated by the weighted sum of component entropies. No entropy bonus is enabled in this baseline.
 - The implementation expects finite, non-degenerate continuous Box action bounds.
-- Synchronous vector environments are used for a simple, reproducible baseline.
+- Gymnasium vector environments use explicit SAME_STEP autoreset semantics so a reset-only transition is never inserted into the rollout.
 
 ## Project layout
 
