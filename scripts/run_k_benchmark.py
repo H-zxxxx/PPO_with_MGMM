@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Multi-seed MixPPO benchmark: compare mixture size K on wall-clock and return."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--env-id", type=str, default="Pendulum-v1")
+    parser.add_argument("--ks", type=int, nargs="+", default=[1, 4])
+    parser.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
+    parser.add_argument("--total-timesteps", type=int, default=200_000)
+    parser.add_argument("--num-envs", type=int, default=2)
+    parser.add_argument("--num-steps", type=int, default=512)
+    parser.add_argument("--num-minibatches", type=int, default=8)
+    parser.add_argument("--update-epochs", type=int, default=10)
+    parser.add_argument("--eval-episodes", type=int, default=5)
+    parser.add_argument("--output-dir", type=str, default="benchmarks")
+    parser.add_argument("--tag", type=str, default=None)
+    parser.add_argument("--no-cuda", action="store_true", default=False)
+    parser.add_argument(
+        "--skip-eval",
+        action="store_true",
+        help="Only train and parse TensorBoard (faster smoke).",
+    )
+    return parser.parse_args()
+
+
+def scalar_events(run_dir: Path, tag: str) -> list[tuple[int, float]]:
+    event_files = list(run_dir.glob("events.out.tfevents.*"))
+    if not event_files:
+        return []
+    acc = EventAccumulator(str(run_dir))
+    acc.Reload()
+    if tag not in acc.Tags().get("scalars", []):
+        return []
+    return [(int(e.step), float(e.value)) for e in acc.Scalars(tag)]
+
+
+def summarize_returns(values: list[float], window: int = 20) -> dict:
+    if not values:
+        return {
+            "count": 0,
+            "mean_all": None,
+            "mean_last_window": None,
+            "best": None,
+            "last": None,
+        }
+    window_vals = values[-window:]
+    return {
+        "count": len(values),
+        "mean_all": statistics.fmean(values),
+        "mean_last_window": statistics.fmean(window_vals),
+        "best": max(values),
+        "last": values[-1],
+    }
+
+
+def run_one(
+    *,
+    env_id: str,
+    k: int,
+    seed: int,
+    total_timesteps: int,
+    num_envs: int,
+    num_steps: int,
+    num_minibatches: int,
+    update_epochs: int,
+    eval_episodes: int,
+    output_dir: Path,
+    no_cuda: bool,
+    skip_eval: bool,
+) -> dict:
+    run_name = f"{env_id}__k{k}__seed{seed}"
+    run_dir = output_dir / "runs" / run_name
+    run_dir.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        sys.executable,
+        str(ROOT / "train.py"),
+        "--env-id",
+        env_id,
+        "--total-timesteps",
+        str(total_timesteps),
+        "--num-envs",
+        str(num_envs),
+        "--num-steps",
+        str(num_steps),
+        "--num-minibatches",
+        str(num_minibatches),
+        "--update-epochs",
+        str(update_epochs),
+        "--num-components",
+        str(k),
+        "--seed",
+        str(seed),
+        "--run-name",
+        run_name,
+        "--save-model",
+    ]
+    if no_cuda:
+        cmd.append("--no-cuda")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT)
+    # Write TensorBoard under output_dir/runs by chdir into output_dir? train.py writes runs/{run_name}
+    # relative to CWD. Run from output_dir so artifacts stay together.
+    started = time.perf_counter()
+    proc = subprocess.run(
+        cmd,
+        cwd=str(output_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    wall_seconds = time.perf_counter() - started
+
+    tb_dir = output_dir / "runs" / run_name
+    returns = [v for _, v in scalar_events(tb_dir, "charts/episodic_return")]
+    lengths = [v for _, v in scalar_events(tb_dir, "charts/episodic_length")]
+    sps_series = [v for _, v in scalar_events(tb_dir, "charts/SPS")]
+    return_stats = summarize_returns(returns)
+
+    eval_stats = None
+    checkpoint = tb_dir / "mixppo.pt"
+    if not skip_eval and proc.returncode == 0 and checkpoint.exists():
+        eval_cmd = [
+            sys.executable,
+            str(ROOT / "eval.py"),
+            "--checkpoint",
+            str(checkpoint),
+            "--episodes",
+            str(eval_episodes),
+            "--seed",
+            str(1000 + seed),
+        ]
+        if no_cuda:
+            eval_cmd.append("--no-cuda")
+        eval_proc = subprocess.run(
+            eval_cmd,
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        mean_return = None
+        for line in eval_proc.stdout.splitlines():
+            if line.startswith("mean_return="):
+                # mean_return=-123.45 +/- 1.23, mean_length=200.0
+                mean_return = float(line.split("=")[1].split()[0])
+        eval_stats = {
+            "returncode": eval_proc.returncode,
+            "mean_return": mean_return,
+            "stdout_tail": eval_proc.stdout[-1000:],
+            "stderr_tail": eval_proc.stderr[-1000:],
+        }
+
+    result = {
+        "env_id": env_id,
+        "k": k,
+        "seed": seed,
+        "total_timesteps": total_timesteps,
+        "wall_seconds": wall_seconds,
+        "sps_final": sps_series[-1] if sps_series else None,
+        "sps_mean": statistics.fmean(sps_series) if sps_series else None,
+        "train_returncode": proc.returncode,
+        "return_stats": return_stats,
+        "episode_count": len(returns),
+        "mean_episode_length": statistics.fmean(lengths) if lengths else None,
+        "eval": eval_stats,
+        "run_dir": str(tb_dir),
+        "stdout_tail": proc.stdout[-2000:],
+        "stderr_tail": proc.stderr[-2000:],
+    }
+    (tb_dir / "benchmark_metrics.json").write_text(json.dumps(result, indent=2))
+    print(
+        f"[done] {run_name}: wall={wall_seconds:.1f}s "
+        f"last_window_return={return_stats['mean_last_window']} "
+        f"sps={result['sps_final']} rc={proc.returncode}",
+        flush=True,
+    )
+    if proc.returncode != 0:
+        print(proc.stderr[-1500:], flush=True)
+    return result
+
+
+def aggregate(rows: list[dict]) -> dict:
+    by_k: dict[int, list[dict]] = {}
+    for row in rows:
+        by_k.setdefault(row["k"], []).append(row)
+
+    summary = {}
+    for k, items in sorted(by_k.items()):
+        walls = [r["wall_seconds"] for r in items]
+        sps = [r["sps_final"] for r in items if r["sps_final"] is not None]
+        last_windows = [
+            r["return_stats"]["mean_last_window"]
+            for r in items
+            if r["return_stats"]["mean_last_window"] is not None
+        ]
+        eval_means = [
+            r["eval"]["mean_return"]
+            for r in items
+            if r.get("eval") and r["eval"].get("mean_return") is not None
+        ]
+        summary[str(k)] = {
+            "n": len(items),
+            "wall_seconds_mean": statistics.fmean(walls),
+            "wall_seconds_std": statistics.pstdev(walls) if len(walls) > 1 else 0.0,
+            "sps_mean": statistics.fmean(sps) if sps else None,
+            "train_last_window_return_mean": statistics.fmean(last_windows) if last_windows else None,
+            "train_last_window_return_std": statistics.pstdev(last_windows) if len(last_windows) > 1 else 0.0,
+            "eval_mean_return_mean": statistics.fmean(eval_means) if eval_means else None,
+            "eval_mean_return_std": statistics.pstdev(eval_means) if len(eval_means) > 1 else 0.0,
+        }
+    return summary
+
+
+def main() -> None:
+    args = parse_args()
+    tag = args.tag or time.strftime("%Y%m%d-%H%M%S")
+    output_dir = (ROOT / args.output_dir / f"{args.env_id}__{tag}").resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict] = []
+    for k in args.ks:
+        for seed in args.seeds:
+            rows.append(
+                run_one(
+                    env_id=args.env_id,
+                    k=k,
+                    seed=seed,
+                    total_timesteps=args.total_timesteps,
+                    num_envs=args.num_envs,
+                    num_steps=args.num_steps,
+                    num_minibatches=args.num_minibatches,
+                    update_epochs=args.update_epochs,
+                    eval_episodes=args.eval_episodes,
+                    output_dir=output_dir,
+                    no_cuda=args.no_cuda,
+                    skip_eval=args.skip_eval,
+                )
+            )
+
+    payload = {
+        "config": vars(args),
+        "output_dir": str(output_dir),
+        "runs": rows,
+        "summary_by_k": aggregate(rows),
+    }
+    out_path = output_dir / "summary.json"
+    out_path.write_text(json.dumps(payload, indent=2))
+    print(json.dumps(payload["summary_by_k"], indent=2))
+    print(f"Wrote {out_path}")
+
+
+if __name__ == "__main__":
+    main()

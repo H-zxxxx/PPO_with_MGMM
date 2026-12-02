@@ -72,6 +72,18 @@ Deterministic evaluation uses the highest-weight component mean mapped through t
 
     pytest -q
 
+## Benchmark (multi-seed K comparison)
+
+Pendulum CPU example (K=1 vs K=4, seeds 1/2/3):
+
+    PYTHONPATH=. python3 scripts/run_k_benchmark.py \
+      --env-id Pendulum-v1 --ks 1 4 --seeds 1 2 3 \
+      --total-timesteps 200000 --num-envs 2 --num-steps 512 \
+      --num-minibatches 8 --update-epochs 10 --eval-episodes 5 \
+      --no-cuda --tag pendulum-k1k4 --output-dir benchmarks
+
+Writes per-run metrics and `summary.json` under `benchmarks/`.
+
 ## Current design choices
 
 - Full covariance is state-independent, with one Cholesky factor per mixture component. This is a baseline limit, not the final expressivity target.
