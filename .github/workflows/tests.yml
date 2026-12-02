@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, "refactor/**"]
+    branches: [main, "refactor/**", "cursor/**"]
 
 jobs:
   test:
@@ -33,4 +33,11 @@ jobs:
             --num-minibatches 4 \
             --update-epochs 1 \
             --num-components 2 \
-            --no-save-model
+            --run-name ci-smoke \
+            --save-model
+      - name: Run eval smoke test
+        run: |
+          python eval.py \
+            --checkpoint runs/ci-smoke/mixppo.pt \
+            --episodes 1 \
+            --seed 0

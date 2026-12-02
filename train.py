@@ -15,6 +15,7 @@ import torch.optim as optim
 from torch.utils.tensorboard import SummaryWriter
 
 from mixppo.buffer import RolloutBuffer
+from mixppo.env_factory import collect_observation_rms, make_env
 from mixppo.networks import MixPPOAgent
 from mixppo.ppo import ppo_policy_loss, ppo_value_loss
 
@@ -39,6 +40,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--anneal-lr", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--norm-adv", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--clip-vloss", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--normalize-obs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Running observation normalization with clipped range (CleanRL-style).",
+    )
+    parser.add_argument(
+        "--normalize-reward",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Running return normalization for training rewards (CleanRL-style).",
+    )
     parser.add_argument("--cuda", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--torch-deterministic", action=argparse.BooleanOptionalAction, default=True)
@@ -58,15 +71,6 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def make_env(env_id: str, seed: int):
-    def thunk():
-        env = gym.make(env_id)
-        env = gym.wrappers.FlattenObservation(env)
-        env = gym.wrappers.RecordEpisodeStatistics(env)
-        return env
-    return thunk
-
-
 def get_final_observation_values(
     agent: MixPPOAgent,
     next_observations: torch.Tensor,
@@ -79,6 +83,9 @@ def get_final_observation_values(
 
     Gymnasium 0.29 calls this field final_observation; Gymnasium 1.x renamed it
     final_obs. The corresponding boolean masks are _final_observation/_final_obs.
+
+    When observation normalization is enabled, Gymnasium already normalizes the
+    final observation before it appears in infos.
     """
     with torch.no_grad():
         next_values = agent.get_value(next_observations)
@@ -121,7 +128,16 @@ def main() -> None:
 
     device = torch.device("cuda" if args.cuda and torch.cuda.is_available() else "cpu")
     envs = gym.vector.SyncVectorEnv(
-        [make_env(args.env_id, args.seed + i) for i in range(args.num_envs)],
+        [
+            make_env(
+                args.env_id,
+                args.seed + i,
+                gamma=args.gamma,
+                normalize_obs=args.normalize_obs,
+                normalize_reward=args.normalize_reward,
+            )
+            for i in range(args.num_envs)
+        ],
         autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
     )
     if not isinstance(envs.single_action_space, gym.spaces.Box):
@@ -272,16 +288,17 @@ def main() -> None:
     if args.save_model:
         output_path = Path("runs") / run_name / "mixppo.pt"
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "model_state_dict": agent.state_dict(),
-                "config": vars(args),
-                "observation_shape": envs.single_observation_space.shape,
-                "action_low": envs.single_action_space.low,
-                "action_high": envs.single_action_space.high,
-            },
-            output_path,
-        )
+        payload = {
+            "model_state_dict": agent.state_dict(),
+            "config": vars(args),
+            "observation_shape": tuple(envs.single_observation_space.shape),
+            "action_low": np.asarray(envs.single_action_space.low),
+            "action_high": np.asarray(envs.single_action_space.high),
+            "obs_rms": None,
+        }
+        if args.normalize_obs:
+            payload["obs_rms"] = collect_observation_rms(envs)
+        torch.save(payload, output_path)
         print(f"Saved model to {output_path}")
 
     envs.close()
