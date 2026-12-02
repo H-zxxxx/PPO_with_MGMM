@@ -90,8 +90,14 @@ class MixPPOAgent(nn.Module):
         self.covariance = CholeskyParameterization(
             num_components, self.action_dim, initial_scale=initial_scale
         )
-        self.register_buffer("action_low", torch.as_tensor(action_low, dtype=torch.float32))
-        self.register_buffer("action_high", torch.as_tensor(action_high, dtype=torch.float32))
+        self.register_buffer(
+            "action_low",
+            torch.as_tensor(action_low, dtype=torch.float32).reshape(-1),
+        )
+        self.register_buffer(
+            "action_high",
+            torch.as_tensor(action_high, dtype=torch.float32).reshape(-1),
+        )
 
     def _flatten_obs(self, observations: Tensor) -> Tensor:
         return observations.reshape(observations.shape[0], -1)
