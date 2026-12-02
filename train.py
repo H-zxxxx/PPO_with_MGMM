@@ -63,7 +63,6 @@ def make_env(env_id: str, seed: int):
         env = gym.make(env_id)
         env = gym.wrappers.FlattenObservation(env)
         env = gym.wrappers.RecordEpisodeStatistics(env)
-        env.reset(seed=seed)
         return env
     return thunk
 
@@ -76,16 +75,24 @@ def get_final_observation_values(
     terminations: np.ndarray,
     device: torch.device,
 ) -> torch.Tensor:
-    """Bootstrap time-limit truncations from their final pre-reset observations."""
+    """Bootstrap time-limit truncations from their final pre-reset observations.
+
+    Gymnasium 0.29 calls this field final_observation; Gymnasium 1.x renamed it
+    final_obs. The corresponding boolean masks are _final_observation/_final_obs.
+    """
     with torch.no_grad():
         next_values = agent.get_value(next_observations)
 
-    final_observations = infos.get("final_observation")
+    final_observations = infos.get("final_obs")
+    final_mask_key = "_final_obs"
+    if final_observations is None:
+        final_observations = infos.get("final_observation")
+        final_mask_key = "_final_observation"
     if final_observations is None:
         return next_values
 
     done_mask = np.logical_or(truncations, terminations)
-    final_mask = np.asarray(infos.get("_final_observation", done_mask), dtype=bool)
+    final_mask = np.asarray(infos.get(final_mask_key, done_mask), dtype=bool)
     for env_index in range(len(truncations)):
         if not truncations[env_index] or terminations[env_index] or not final_mask[env_index]:
             continue
@@ -114,7 +121,8 @@ def main() -> None:
 
     device = torch.device("cuda" if args.cuda and torch.cuda.is_available() else "cpu")
     envs = gym.vector.SyncVectorEnv(
-        [make_env(args.env_id, args.seed + i) for i in range(args.num_envs)]
+        [make_env(args.env_id, args.seed + i) for i in range(args.num_envs)],
+        autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
     )
     if not isinstance(envs.single_action_space, gym.spaces.Box):
         raise TypeError("MixPPO currently supports continuous Box action spaces only.")
@@ -147,7 +155,7 @@ def main() -> None:
             args.num_steps,
             args.num_envs,
             envs.single_observation_space.shape,
-            envs.single_action_space.shape,
+            (agent.action_dim,),
             device,
         )
 
@@ -156,8 +164,11 @@ def main() -> None:
             with torch.no_grad():
                 action, log_prob, value = agent.get_action_and_value(next_observation)
 
+            env_action = action.cpu().numpy().reshape(
+                (args.num_envs,) + envs.single_action_space.shape
+            )
             next_obs_np, reward_np, terminated_np, truncated_np, infos = envs.step(
-                action.cpu().numpy()
+                env_action
             )
             next_obs_tensor = torch.as_tensor(next_obs_np, dtype=torch.float32, device=device)
             next_values = get_final_observation_values(
@@ -199,7 +210,7 @@ def main() -> None:
             args.gamma, args.gae_lambda
         )
         flat_obs = buffer.observations.reshape((-1,) + envs.single_observation_space.shape)
-        flat_actions = buffer.actions.reshape((-1,) + envs.single_action_space.shape)
+        flat_actions = buffer.actions.reshape((-1, agent.action_dim))
         flat_log_probs = buffer.log_probs.reshape(-1)
         flat_advantages = advantages.reshape(-1)
         flat_returns = returns.reshape(-1)
