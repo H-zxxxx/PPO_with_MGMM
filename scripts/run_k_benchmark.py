@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Multi-seed MixPPO benchmark: compare mixture size K on wall-clock and return."""
+"""Multi-seed MixPPO benchmark: compare mixture size K on wall-clock and return.
+
+HalfCheetah / MuJoCo example (local GPU):
+
+    python scripts/run_k_benchmark.py ^
+      --env-id HalfCheetah-v5 --ks 1 4 --seeds 1 2 3 ^
+      --total-timesteps 1000000 --num-envs 1 --num-steps 2048 ^
+      --num-minibatches 32 --update-epochs 10 --eval-episodes 5 ^
+      --tag halfcheetah-k1k4 --output-dir benchmarks --resume
+"""
 
 from __future__ import annotations
 
@@ -37,6 +46,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Only train and parse TensorBoard (faster smoke).",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse existing per-run benchmark_metrics.json when train_returncode==0.",
+    )
     return parser.parse_args()
 
 
@@ -56,17 +70,23 @@ def summarize_returns(values: list[float], window: int = 20) -> dict:
         return {
             "count": 0,
             "mean_all": None,
+            "mean_first_window": None,
             "mean_last_window": None,
             "best": None,
             "last": None,
+            "improved": None,
         }
-    window_vals = values[-window:]
+    first = values[: min(window, len(values))]
+    last = values[-min(window, len(values)) :]
+    improved = statistics.fmean(last) - statistics.fmean(first)
     return {
         "count": len(values),
         "mean_all": statistics.fmean(values),
-        "mean_last_window": statistics.fmean(window_vals),
+        "mean_first_window": statistics.fmean(first),
+        "mean_last_window": statistics.fmean(last),
         "best": max(values),
         "last": values[-1],
+        "improved": improved,
     }
 
 
@@ -84,10 +104,18 @@ def run_one(
     output_dir: Path,
     no_cuda: bool,
     skip_eval: bool,
+    resume: bool,
 ) -> dict:
     run_name = f"{env_id}__k{k}__seed{seed}"
-    run_dir = output_dir / "runs" / run_name
-    run_dir.parent.mkdir(parents=True, exist_ok=True)
+    tb_dir = output_dir / "runs" / run_name
+    metrics_path = tb_dir / "benchmark_metrics.json"
+    tb_dir.mkdir(parents=True, exist_ok=True)
+
+    if resume and metrics_path.exists():
+        cached = json.loads(metrics_path.read_text(encoding="utf-8"))
+        if cached.get("train_returncode") == 0:
+            print(f"[skip] {run_name}: reuse {metrics_path}", flush=True)
+            return cached
 
     cmd = [
         sys.executable,
@@ -117,20 +145,23 @@ def run_one(
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT)
-    # Write TensorBoard under output_dir/runs by chdir into output_dir? train.py writes runs/{run_name}
-    # relative to CWD. Run from output_dir so artifacts stay together.
+    # train.py writes runs/{run_name} relative to CWD; keep artifacts under output_dir.
+    train_log = tb_dir / "train.log"
     started = time.perf_counter()
-    proc = subprocess.run(
-        cmd,
-        cwd=str(output_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    print(f"[run] {run_name}: {' '.join(cmd)}", flush=True)
+    with train_log.open("w", encoding="utf-8") as log_handle:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(output_dir),
+            env=env,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
     wall_seconds = time.perf_counter() - started
+    train_log_tail = train_log.read_text(encoding="utf-8", errors="replace")[-2000:]
 
-    tb_dir = output_dir / "runs" / run_name
     returns = [v for _, v in scalar_events(tb_dir, "charts/episodic_return")]
     lengths = [v for _, v in scalar_events(tb_dir, "charts/episodic_length")]
     sps_series = [v for _, v in scalar_events(tb_dir, "charts/SPS")]
@@ -151,24 +182,27 @@ def run_one(
         ]
         if no_cuda:
             eval_cmd.append("--no-cuda")
-        eval_proc = subprocess.run(
-            eval_cmd,
-            cwd=str(ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        eval_log = tb_dir / "eval.log"
+        with eval_log.open("w", encoding="utf-8") as log_handle:
+            eval_proc = subprocess.run(
+                eval_cmd,
+                cwd=str(ROOT),
+                env=env,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+        eval_text = eval_log.read_text(encoding="utf-8", errors="replace")
         mean_return = None
-        for line in eval_proc.stdout.splitlines():
+        for line in eval_text.splitlines():
             if line.startswith("mean_return="):
-                # mean_return=-123.45 +/- 1.23, mean_length=200.0
                 mean_return = float(line.split("=")[1].split()[0])
         eval_stats = {
             "returncode": eval_proc.returncode,
             "mean_return": mean_return,
-            "stdout_tail": eval_proc.stdout[-1000:],
-            "stderr_tail": eval_proc.stderr[-1000:],
+            "stdout_tail": eval_text[-1000:],
+            "stderr_tail": "",
         }
 
     result = {
@@ -185,18 +219,20 @@ def run_one(
         "mean_episode_length": statistics.fmean(lengths) if lengths else None,
         "eval": eval_stats,
         "run_dir": str(tb_dir),
-        "stdout_tail": proc.stdout[-2000:],
-        "stderr_tail": proc.stderr[-2000:],
+        "stdout_tail": train_log_tail,
+        "stderr_tail": "",
     }
-    (tb_dir / "benchmark_metrics.json").write_text(json.dumps(result, indent=2))
+    metrics_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(
         f"[done] {run_name}: wall={wall_seconds:.1f}s "
-        f"last_window_return={return_stats['mean_last_window']} "
+        f"first={return_stats['mean_first_window']} "
+        f"last={return_stats['mean_last_window']} "
+        f"improved={return_stats['improved']} "
         f"sps={result['sps_final']} rc={proc.returncode}",
         flush=True,
     )
     if proc.returncode != 0:
-        print(proc.stderr[-1500:], flush=True)
+        print(train_log_tail[-1500:], flush=True)
     return result
 
 
@@ -212,7 +248,17 @@ def aggregate(rows: list[dict]) -> dict:
         last_windows = [
             r["return_stats"]["mean_last_window"]
             for r in items
-            if r["return_stats"]["mean_last_window"] is not None
+            if r["return_stats"].get("mean_last_window") is not None
+        ]
+        first_windows = [
+            r["return_stats"]["mean_first_window"]
+            for r in items
+            if r["return_stats"].get("mean_first_window") is not None
+        ]
+        improved = [
+            r["return_stats"]["improved"]
+            for r in items
+            if r["return_stats"].get("improved") is not None
         ]
         eval_means = [
             r["eval"]["mean_return"]
@@ -224,8 +270,10 @@ def aggregate(rows: list[dict]) -> dict:
             "wall_seconds_mean": statistics.fmean(walls),
             "wall_seconds_std": statistics.pstdev(walls) if len(walls) > 1 else 0.0,
             "sps_mean": statistics.fmean(sps) if sps else None,
+            "train_first_window_return_mean": statistics.fmean(first_windows) if first_windows else None,
             "train_last_window_return_mean": statistics.fmean(last_windows) if last_windows else None,
             "train_last_window_return_std": statistics.pstdev(last_windows) if len(last_windows) > 1 else 0.0,
+            "train_improved_mean": statistics.fmean(improved) if improved else None,
             "eval_mean_return_mean": statistics.fmean(eval_means) if eval_means else None,
             "eval_mean_return_std": statistics.pstdev(eval_means) if len(eval_means) > 1 else 0.0,
         }
@@ -255,6 +303,7 @@ def main() -> None:
                     output_dir=output_dir,
                     no_cuda=args.no_cuda,
                     skip_eval=args.skip_eval,
+                    resume=args.resume,
                 )
             )
 
@@ -265,7 +314,7 @@ def main() -> None:
         "summary_by_k": aggregate(rows),
     }
     out_path = output_dir / "summary.json"
-    out_path.write_text(json.dumps(payload, indent=2))
+    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(json.dumps(payload["summary_by_k"], indent=2))
     print(f"Wrote {out_path}")
 

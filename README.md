@@ -82,6 +82,14 @@ Pendulum CPU example (K=1 vs K=4, seeds 1/2/3):
       --num-minibatches 8 --update-epochs 10 --eval-episodes 5 \
       --no-cuda --tag pendulum-k1k4 --output-dir benchmarks
 
+HalfCheetah GPU example (same K comparison; use `--resume` to continue after interrupts):
+
+    python scripts/run_k_benchmark.py \
+      --env-id HalfCheetah-v5 --ks 1 4 --seeds 1 2 3 \
+      --total-timesteps 1000000 --num-envs 1 --num-steps 2048 \
+      --num-minibatches 32 --update-epochs 10 --eval-episodes 5 \
+      --tag halfcheetah-k1k4 --output-dir benchmarks --resume
+
 Writes per-run metrics and `summary.json` under `benchmarks/`.
 
 ## Current design choices
