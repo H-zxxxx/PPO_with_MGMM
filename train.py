@@ -15,8 +15,9 @@ import torch.optim as optim
 from torch.utils.tensorboard import SummaryWriter
 
 from mixppo.buffer import RolloutBuffer
+from mixppo.diagnostics import compute_gmm_diagnostics, estimate_component_mutual_info
 from mixppo.env_factory import collect_observation_rms, make_env
-from mixppo.networks import MixPPOAgent
+from mixppo.networks import VALID_COV_TYPES, MixPPOAgent
 from mixppo.ppo import ppo_policy_loss, ppo_value_loss
 
 
@@ -37,6 +38,37 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-kl", type=float, default=None)
     parser.add_argument("--num-components", type=int, default=4)
     parser.add_argument("--initial-scale", type=float, default=0.5)
+    parser.add_argument(
+        "--cov-type",
+        type=str,
+        choices=VALID_COV_TYPES,
+        default="full",
+        help="Covariance parameterization per component: full Cholesky or diagonal.",
+    )
+    parser.add_argument(
+        "--state-dependent-cov",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Predict covariance factors from actor features instead of state-independent parameters.",
+    )
+    parser.add_argument(
+        "--mi-coef",
+        type=float,
+        default=0.0,
+        help="Optional weight for component mutual information I(Z; A | s) bonus (0 disables).",
+    )
+    parser.add_argument(
+        "--weight-ent-coef",
+        type=float,
+        default=0.0,
+        help="Optional weight for mixture-weight entropy H(Z | s) bonus (0 disables).",
+    )
+    parser.add_argument(
+        "--mi-samples",
+        type=int,
+        default=1,
+        help="Stratified Monte Carlo samples per component for I(Z; A | s).",
+    )
     parser.add_argument("--anneal-lr", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--norm-adv", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--clip-vloss", action=argparse.BooleanOptionalAction, default=True)
@@ -66,6 +98,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("num-minibatches must be in [1, num-envs * num-steps].")
     if args.num_components < 1:
         parser.error("num-components must be positive.")
+    if args.mi_samples < 1:
+        parser.error("mi-samples must be at least 1.")
     if args.total_timesteps < batch_size:
         parser.error("total-timesteps must cover at least one rollout.")
     return args
@@ -179,6 +213,8 @@ def main() -> None:
         action_high=envs.single_action_space.high,
         num_components=args.num_components,
         initial_scale=args.initial_scale,
+        cov_type=args.cov_type,
+        state_dependent_cov=args.state_dependent_cov,
     ).to(device)
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
 
@@ -191,6 +227,7 @@ def main() -> None:
     next_observation = torch.as_tensor(next_observation, dtype=torch.float32, device=device)
     global_step = 0
     start_time = time.time()
+    use_regularizers = args.mi_coef != 0.0 or args.weight_ent_coef != 0.0
 
     for update in range(1, num_updates + 1):
         if args.anneal_lr:
@@ -264,7 +301,16 @@ def main() -> None:
             np.random.shuffle(indices)
             for minibatch_indices in np.array_split(indices, args.num_minibatches):
                 mb = torch.as_tensor(minibatch_indices, dtype=torch.long, device=device)
-                new_log_probs, new_values = agent.evaluate_actions(flat_obs[mb], flat_actions[mb])
+                if use_regularizers:
+                    new_log_probs, new_values, distribution = (
+                        agent.evaluate_actions_with_distribution(flat_obs[mb], flat_actions[mb])
+                    )
+                else:
+                    new_log_probs, new_values = agent.evaluate_actions(
+                        flat_obs[mb], flat_actions[mb]
+                    )
+                    distribution = None
+
                 mb_advantages = flat_advantages[mb]
                 if args.norm_adv and mb_advantages.numel() > 1:
                     mb_advantages = (
@@ -279,6 +325,16 @@ def main() -> None:
                     args.clip_coef, args.clip_vloss
                 )
                 loss = policy_loss + args.vf_coef * value_loss
+
+                if distribution is not None:
+                    if args.mi_coef != 0.0:
+                        mi = estimate_component_mutual_info(
+                            distribution, num_samples=args.mi_samples
+                        ).mean()
+                        loss = loss - args.mi_coef * mi
+                    if args.weight_ent_coef != 0.0:
+                        w_ent = distribution.base_dist.mixture_distribution.entropy().mean()
+                        loss = loss - args.weight_ent_coef * w_ent
 
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -296,6 +352,12 @@ def main() -> None:
             if stop_early:
                 break
 
+        with torch.no_grad():
+            diag_obs = flat_obs[: min(batch_size, 512)]
+            gmm_diag = compute_gmm_diagnostics(
+                agent.get_distribution(diag_obs), num_mi_samples=args.mi_samples
+            )
+
         sps = int(global_step / max(time.time() - start_time, 1e-8))
         writer.add_scalar("charts/learning_rate", optimizer.param_groups[0]["lr"], global_step)
         writer.add_scalar("losses/policy_loss", torch.stack(policy_losses).mean().item(), global_step)
@@ -303,10 +365,14 @@ def main() -> None:
         writer.add_scalar("losses/approx_kl", torch.stack(approx_kls).mean().item(), global_step)
         writer.add_scalar("losses/clip_fraction", torch.stack(clip_fractions).mean().item(), global_step)
         writer.add_scalar("charts/SPS", sps, global_step)
+        for diag_name, diag_value in gmm_diag.items():
+            writer.add_scalar(f"gmm/{diag_name}", diag_value.item(), global_step)
         print(
             f"update={update}/{num_updates}, step={global_step}, "
             f"policy_loss={policy_losses[-1].item():.4f}, "
-            f"value_loss={value_losses[-1].item():.4f}, SPS={sps}"
+            f"value_loss={value_losses[-1].item():.4f}, "
+            f"eff_k={gmm_diag['effective_k'].item():.2f}, "
+            f"mi={gmm_diag['mutual_info'].item():.3f}, SPS={sps}"
         )
 
     if args.save_model:

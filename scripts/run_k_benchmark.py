@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Multi-seed MixPPO benchmark: compare mixture size K on wall-clock and return.
+"""Multi-seed MixPPO benchmark: compare mixture size K and ablations on wall-clock, return, and GMM diagnostics.
 
-HalfCheetah / MuJoCo example (local GPU):
+HalfCheetah / MuJoCo example:
 
-    python scripts/run_k_benchmark.py ^
-      --env-id HalfCheetah-v5 --ks 1 4 --seeds 1 2 3 ^
-      --total-timesteps 1000000 --num-envs 1 --num-steps 2048 ^
-      --num-minibatches 32 --update-epochs 10 --eval-episodes 5 ^
-      --tag halfcheetah-k1k4 --output-dir benchmarks --resume
+    python scripts/run_k_benchmark.py \
+      --env-id HalfCheetah-v5 --ks 1 2 4 8 --seeds 1 2 3 \
+      --total-timesteps 1000000 --num-envs 4 --num-steps 512 \
+      --num-minibatches 32 --update-epochs 10 --eval-episodes 5 \
+      --tag halfcheetah-k1248 --output-dir benchmarks --resume
 """
 
 from __future__ import annotations
@@ -25,6 +25,16 @@ from tensorboard.backend.event_processing.event_accumulator import EventAccumula
 
 
 ROOT = Path(__file__).resolve().parents[1]
+GMM_DIAG_KEYS = (
+    "effective_k",
+    "weight_entropy",
+    "max_weight",
+    "min_weight",
+    "mean_pairwise_dist",
+    "mean_diag_scale",
+    "cond_entropy",
+    "mutual_info",
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -37,6 +47,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-steps", type=int, default=512)
     parser.add_argument("--num-minibatches", type=int, default=8)
     parser.add_argument("--update-epochs", type=int, default=10)
+    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--initial-scale", type=float, default=0.5)
+    parser.add_argument("--cov-type", type=str, choices=["full", "diag"], default="full")
+    parser.add_argument("--state-dependent-cov", action="store_true", default=False)
+    parser.add_argument("--mi-coef", type=float, default=0.0)
+    parser.add_argument("--weight-ent-coef", type=float, default=0.0)
+    parser.add_argument("--mi-samples", type=int, default=1)
     parser.add_argument("--eval-episodes", type=int, default=5)
     parser.add_argument("--output-dir", type=str, default="benchmarks")
     parser.add_argument("--tag", type=str, default=None)
@@ -100,6 +117,13 @@ def run_one(
     num_steps: int,
     num_minibatches: int,
     update_epochs: int,
+    learning_rate: float,
+    initial_scale: float,
+    cov_type: str,
+    state_dependent_cov: bool,
+    mi_coef: float,
+    weight_ent_coef: float,
+    mi_samples: int,
     eval_episodes: int,
     output_dir: Path,
     no_cuda: bool,
@@ -132,6 +156,18 @@ def run_one(
         str(num_minibatches),
         "--update-epochs",
         str(update_epochs),
+        "--learning-rate",
+        str(learning_rate),
+        "--initial-scale",
+        str(initial_scale),
+        "--cov-type",
+        cov_type,
+        "--mi-coef",
+        str(mi_coef),
+        "--weight-ent-coef",
+        str(weight_ent_coef),
+        "--mi-samples",
+        str(mi_samples),
         "--num-components",
         str(k),
         "--seed",
@@ -140,6 +176,8 @@ def run_one(
         run_name,
         "--save-model",
     ]
+    if state_dependent_cov:
+        cmd.append("--state-dependent-cov")
     if no_cuda:
         cmd.append("--no-cuda")
 
@@ -166,6 +204,11 @@ def run_one(
     lengths = [v for _, v in scalar_events(tb_dir, "charts/episodic_length")]
     sps_series = [v for _, v in scalar_events(tb_dir, "charts/SPS")]
     return_stats = summarize_returns(returns)
+
+    gmm_final: dict[str, float | None] = {}
+    for key in GMM_DIAG_KEYS:
+        series = scalar_events(tb_dir, f"gmm/{key}")
+        gmm_final[key] = series[-1][1] if series else None
 
     eval_stats = None
     checkpoint = tb_dir / "mixppo.pt"
@@ -210,11 +253,16 @@ def run_one(
         "k": k,
         "seed": seed,
         "total_timesteps": total_timesteps,
+        "cov_type": cov_type,
+        "state_dependent_cov": state_dependent_cov,
+        "mi_coef": mi_coef,
+        "weight_ent_coef": weight_ent_coef,
         "wall_seconds": wall_seconds,
         "sps_final": sps_series[-1] if sps_series else None,
         "sps_mean": statistics.fmean(sps_series) if sps_series else None,
         "train_returncode": proc.returncode,
         "return_stats": return_stats,
+        "gmm_final": gmm_final,
         "episode_count": len(returns),
         "mean_episode_length": statistics.fmean(lengths) if lengths else None,
         "eval": eval_stats,
@@ -227,7 +275,8 @@ def run_one(
         f"[done] {run_name}: wall={wall_seconds:.1f}s "
         f"first={return_stats['mean_first_window']} "
         f"last={return_stats['mean_last_window']} "
-        f"improved={return_stats['improved']} "
+        f"eff_k={gmm_final.get('effective_k')} "
+        f"mi={gmm_final.get('mutual_info')} "
         f"sps={result['sps_final']} rc={proc.returncode}",
         flush=True,
     )
@@ -265,6 +314,15 @@ def aggregate(rows: list[dict]) -> dict:
             for r in items
             if r.get("eval") and r["eval"].get("mean_return") is not None
         ]
+        gmm_summary = {}
+        for key in GMM_DIAG_KEYS:
+            vals = [
+                r["gmm_final"][key]
+                for r in items
+                if r.get("gmm_final") and r["gmm_final"].get(key) is not None
+            ]
+            gmm_summary[key] = statistics.fmean(vals) if vals else None
+
         summary[str(k)] = {
             "n": len(items),
             "wall_seconds_mean": statistics.fmean(walls),
@@ -276,6 +334,7 @@ def aggregate(rows: list[dict]) -> dict:
             "train_improved_mean": statistics.fmean(improved) if improved else None,
             "eval_mean_return_mean": statistics.fmean(eval_means) if eval_means else None,
             "eval_mean_return_std": statistics.pstdev(eval_means) if len(eval_means) > 1 else 0.0,
+            "gmm_final_mean": gmm_summary,
         }
     return summary
 
@@ -299,6 +358,13 @@ def main() -> None:
                     num_steps=args.num_steps,
                     num_minibatches=args.num_minibatches,
                     update_epochs=args.update_epochs,
+                    learning_rate=args.learning_rate,
+                    initial_scale=args.initial_scale,
+                    cov_type=args.cov_type,
+                    state_dependent_cov=args.state_dependent_cov,
+                    mi_coef=args.mi_coef,
+                    weight_ent_coef=args.weight_ent_coef,
+                    mi_samples=args.mi_samples,
                     eval_episodes=args.eval_episodes,
                     output_dir=output_dir,
                     no_cuda=args.no_cuda,
