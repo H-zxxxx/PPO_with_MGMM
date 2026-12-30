@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Multi-seed MixPPO benchmark: compare mixture size K and ablations on wall-clock, return, and GMM diagnostics.
 
-HalfCheetah / MuJoCo example:
+HalfCheetah / MuJoCo multi-worker CPU example (recommended on multi-core Colab / workstations):
 
     python scripts/run_k_benchmark.py \
       --env-id HalfCheetah-v5 --ks 1 2 4 8 --seeds 1 2 3 \
       --total-timesteps 1000000 --num-envs 4 --num-steps 512 \
       --num-minibatches 32 --update-epochs 10 --eval-episodes 5 \
+      --no-cuda --workers 6 --torch-num-threads 1 \
       --tag halfcheetah-k1248 --output-dir benchmarks --resume
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import statistics
@@ -59,6 +61,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tag", type=str, default=None)
     parser.add_argument("--no-cuda", action="store_true", default=False)
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of (K, seed) runs to execute concurrently.",
+    )
+    parser.add_argument(
+        "--torch-num-threads",
+        type=int,
+        default=None,
+        help="Threads per worker process (defaults to 1 automatically when --workers > 1).",
+    )
+    parser.add_argument(
         "--skip-eval",
         action="store_true",
         help="Only train and parse TensorBoard (faster smoke).",
@@ -68,7 +82,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Reuse existing per-run benchmark_metrics.json when train_returncode==0.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("workers must be at least 1.")
+    if args.torch_num_threads is not None and args.torch_num_threads < 1:
+        parser.error("torch-num-threads must be at least 1.")
+    return args
 
 
 def scalar_events(run_dir: Path, tag: str) -> list[tuple[int, float]]:
@@ -127,6 +146,7 @@ def run_one(
     eval_episodes: int,
     output_dir: Path,
     no_cuda: bool,
+    torch_num_threads: int | None,
     skip_eval: bool,
     resume: bool,
 ) -> dict:
@@ -180,9 +200,18 @@ def run_one(
         cmd.append("--state-dependent-cov")
     if no_cuda:
         cmd.append("--no-cuda")
+    if torch_num_threads is not None:
+        cmd.extend(["--torch-num-threads", str(torch_num_threads)])
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT)
+    if torch_num_threads is not None:
+        threads_str = str(torch_num_threads)
+        env["OMP_NUM_THREADS"] = threads_str
+        env["MKL_NUM_THREADS"] = threads_str
+        env["OPENBLAS_NUM_THREADS"] = threads_str
+        env["NUMEXPR_NUM_THREADS"] = threads_str
+
     # train.py writes runs/{run_name} relative to CWD; keep artifacts under output_dir.
     train_log = tb_dir / "train.log"
     started = time.perf_counter()
@@ -345,33 +374,53 @@ def main() -> None:
     output_dir = (ROOT / args.output_dir / f"{args.env_id}__{tag}").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    torch_threads = (
+        args.torch_num_threads
+        if args.torch_num_threads is not None
+        else (1 if args.workers > 1 else None)
+    )
+    jobs = [(k, seed) for k in args.ks for seed in args.seeds]
+
+    def _run_job(k: int, seed: int) -> dict:
+        return run_one(
+            env_id=args.env_id,
+            k=k,
+            seed=seed,
+            total_timesteps=args.total_timesteps,
+            num_envs=args.num_envs,
+            num_steps=args.num_steps,
+            num_minibatches=args.num_minibatches,
+            update_epochs=args.update_epochs,
+            learning_rate=args.learning_rate,
+            initial_scale=args.initial_scale,
+            cov_type=args.cov_type,
+            state_dependent_cov=args.state_dependent_cov,
+            mi_coef=args.mi_coef,
+            weight_ent_coef=args.weight_ent_coef,
+            mi_samples=args.mi_samples,
+            eval_episodes=args.eval_episodes,
+            output_dir=output_dir,
+            no_cuda=args.no_cuda,
+            torch_num_threads=torch_threads,
+            skip_eval=args.skip_eval,
+            resume=args.resume,
+        )
+
     rows: list[dict] = []
-    for k in args.ks:
-        for seed in args.seeds:
-            rows.append(
-                run_one(
-                    env_id=args.env_id,
-                    k=k,
-                    seed=seed,
-                    total_timesteps=args.total_timesteps,
-                    num_envs=args.num_envs,
-                    num_steps=args.num_steps,
-                    num_minibatches=args.num_minibatches,
-                    update_epochs=args.update_epochs,
-                    learning_rate=args.learning_rate,
-                    initial_scale=args.initial_scale,
-                    cov_type=args.cov_type,
-                    state_dependent_cov=args.state_dependent_cov,
-                    mi_coef=args.mi_coef,
-                    weight_ent_coef=args.weight_ent_coef,
-                    mi_samples=args.mi_samples,
-                    eval_episodes=args.eval_episodes,
-                    output_dir=output_dir,
-                    no_cuda=args.no_cuda,
-                    skip_eval=args.skip_eval,
-                    resume=args.resume,
-                )
-            )
+    if args.workers == 1 or len(jobs) <= 1:
+        for k, seed in jobs:
+            rows.append(_run_job(k, seed))
+    else:
+        print(
+            f"[pool] Running {len(jobs)} jobs with workers={args.workers}, "
+            f"torch_num_threads={torch_threads}, no_cuda={args.no_cuda}",
+            flush=True,
+        )
+        with ThreadPoolExecutor(max_workers=args.workers) as executor:
+            futures = {executor.submit(_run_job, k, seed): (k, seed) for k, seed in jobs}
+            for fut in as_completed(futures):
+                rows.append(fut.result())
+        rows.sort(key=lambda r: (r["k"], r["seed"]))
 
     payload = {
         "config": vars(args),

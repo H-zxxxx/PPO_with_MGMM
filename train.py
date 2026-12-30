@@ -85,6 +85,12 @@ def parse_args() -> argparse.Namespace:
         help="Running return normalization for training rewards (CleanRL-style).",
     )
     parser.add_argument("--cuda", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--torch-num-threads",
+        type=int,
+        default=None,
+        help="Optional torch.set_num_threads() limit (recommended: 1 for multi-worker CPU runs).",
+    )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--torch-deterministic", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--run-name", type=str, default=None)
@@ -100,6 +106,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("num-components must be positive.")
     if args.mi_samples < 1:
         parser.error("mi-samples must be at least 1.")
+    if args.torch_num_threads is not None and args.torch_num_threads < 1:
+        parser.error("torch-num-threads must be positive.")
     if args.total_timesteps < batch_size:
         parser.error("total-timesteps must cover at least one rollout.")
     return args
@@ -182,6 +190,8 @@ def get_final_observation_values(
 
 def main() -> None:
     args = parse_args()
+    if args.torch_num_threads is not None:
+        torch.set_num_threads(args.torch_num_threads)
     run_name = args.run_name or f"{args.env_id}__mixppo__{args.seed}__{int(time.time())}"
     random.seed(args.seed)
     np.random.seed(args.seed)
