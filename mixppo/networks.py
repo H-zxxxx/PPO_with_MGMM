@@ -29,6 +29,10 @@ def _inv_softplus(value: float) -> float:
     return math.log(math.expm1(value))
 
 
+def _logit(prob: float) -> float:
+    return math.log(prob / (1.0 - prob))
+
+
 class CholeskyParameterization(nn.Module):
     """Train one state-independent lower-triangular (or diagonal) factor per component."""
 
@@ -66,7 +70,17 @@ class CholeskyParameterization(nn.Module):
 
 
 class StateDependentCholeskyHead(nn.Module):
-    """Predict state-conditioned Cholesky (or diagonal) scale factors per component."""
+    """Predict well-conditioned state-conditioned Cholesky (or diagonal) factors.
+
+    To avoid numerical ill-conditioning and Cholesky/log-prob blow-ups during
+    PPO updates:
+      1. Diagonal scales are smoothly bounded in (min_scale, max_scale) via
+         log-space sigmoid interpolation.
+      2. Strict lower-triangular entries L_{ij} (i > j) are bounded relative to
+         the row diagonal scale d_i:
+             L_{ij}(s) = d_i(s) * offdiag_scale * tanh(raw_{ij}(s))
+         which keeps D^{-1} L(s) well-conditioned for arbitrary network outputs.
+    """
 
     def __init__(
         self,
@@ -74,20 +88,34 @@ class StateDependentCholeskyHead(nn.Module):
         num_components: int,
         action_dim: int,
         initial_scale: float = 0.5,
-        min_scale: float = 1e-4,
+        min_scale: float = 0.02,
+        max_scale: float = 1.5,
+        max_offdiag_ratio: float = 0.8,
         cov_type: str = "full",
     ) -> None:
         super().__init__()
-        if initial_scale <= min_scale:
-            raise ValueError("initial_scale must be greater than min_scale.")
+        if not (0.0 < min_scale < initial_scale < max_scale):
+            raise ValueError(
+                "Require 0 < min_scale < initial_scale < max_scale for "
+                f"StateDependentCholeskyHead, got ({min_scale}, {initial_scale}, {max_scale})."
+            )
+        if max_offdiag_ratio <= 0.0:
+            raise ValueError("max_offdiag_ratio must be positive.")
         if cov_type not in VALID_COV_TYPES:
             raise ValueError(f"cov_type must be one of {VALID_COV_TYPES}, got {cov_type!r}.")
         self.num_components = num_components
         self.action_dim = action_dim
         self.min_scale = min_scale
+        self.max_scale = max_scale
+        self.log_min_scale = math.log(min_scale)
+        self.log_max_scale = math.log(max_scale)
+        self.offdiag_scale = max_offdiag_ratio / math.sqrt(max(1, action_dim - 1))
         self.cov_type = cov_type
 
-        raw_initial = _inv_softplus(initial_scale - min_scale)
+        init_frac = (math.log(initial_scale) - self.log_min_scale) / (
+            self.log_max_scale - self.log_min_scale
+        )
+        raw_initial = _logit(init_frac)
         if cov_type == "diag":
             self.head = layer_init(
                 nn.Linear(hidden_size, num_components * action_dim),
@@ -108,20 +136,29 @@ class StateDependentCholeskyHead(nn.Module):
             with torch.no_grad():
                 self.head.bias[diag_mask] = raw_initial
 
+    def _bounded_diag(self, raw_diag: Tensor) -> Tensor:
+        log_scale = self.log_min_scale + (
+            self.log_max_scale - self.log_min_scale
+        ) * torch.sigmoid(raw_diag)
+        return torch.exp(log_scale)
+
     def forward(self, features: Tensor) -> Tensor:
         batch_size = features.shape[0]
         if self.cov_type == "diag":
             raw = self.head(features).view(batch_size, self.num_components, self.action_dim)
-            return torch.diag_embed(F.softplus(raw) + self.min_scale)
+            return torch.diag_embed(self._bounded_diag(raw))
 
         raw = self.head(features).view(batch_size, self.num_components, -1)
         factor = features.new_zeros(
             batch_size, self.num_components, self.action_dim, self.action_dim
         )
         factor[:, :, self.tril_row, self.tril_col] = raw
-        lower = torch.tril(factor, diagonal=-1)
-        positive_diag = F.softplus(factor.diagonal(dim1=-2, dim2=-1)) + self.min_scale
-        return lower + torch.diag_embed(positive_diag)
+        positive_diag = self._bounded_diag(factor.diagonal(dim1=-2, dim2=-1))
+        raw_lower = torch.tril(factor, diagonal=-1)
+        bounded_lower = (
+            torch.tanh(raw_lower) * self.offdiag_scale * positive_diag.unsqueeze(-1)
+        )
+        return bounded_lower + torch.diag_embed(positive_diag)
 
 
 class MixPPOAgent(nn.Module):

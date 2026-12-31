@@ -2,7 +2,7 @@
 
 A modular research implementation of Proximal Policy Optimization (PPO) with a multivariate Gaussian mixture policy.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/H-zxxxx/PPO_with_MGMM/blob/refactor/mixppo-colab-ablations/notebooks/mixppo_colab_benchmark.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/H-zxxxx/PPO_with_MGMM/blob/main/notebooks/mixppo_colab_benchmark.ipynb)
 
 This refactor keeps the original experiment script intact and introduces a separate implementation under the `mixppo` package. The first goal is a clear, testable **correctness baseline**, followed by principled diagnostics, covariance ablations, and multi-environment benchmarks.
 

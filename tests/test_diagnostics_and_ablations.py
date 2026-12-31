@@ -152,3 +152,39 @@ def test_state_dependent_covariance_full_and_diag_roundtrip(tmp_path: Path):
         restored = build_agent(load_checkpoint(ckpt_path, torch.device("cpu")), torch.device("cpu"))
         act = select_action(restored, np.zeros(5, dtype=np.float32), torch.device("cpu"), deterministic=True)
         assert act.shape == (2,)
+
+
+def test_state_dependent_cholesky_stays_well_conditioned_under_extreme_inputs():
+    torch.manual_seed(7)
+    for cov_type in ("full", "diag"):
+        agent = MixPPOAgent(
+            observation_shape=(17,),
+            action_low=np.full((6,), -1.0, dtype=np.float32),
+            action_high=np.full((6,), 1.0, dtype=np.float32),
+            num_components=4,
+            cov_type=cov_type,
+            state_dependent_cov=True,
+        )
+        # Stress the covariance head directly with extreme ±100 features.
+        extreme_features = torch.randn(32, 64) * 100.0
+        scale_tril = agent.covariance(extreme_features)
+        diag = scale_tril.diagonal(dim1=-2, dim2=-1)
+        assert torch.isfinite(scale_tril).all()
+        assert torch.all(diag >= agent.covariance.min_scale - 1e-6)
+        assert torch.all(diag <= agent.covariance.max_scale + 1e-6)
+
+        cov = scale_tril @ scale_tril.transpose(-1, -2)
+        assert torch.linalg.cholesky_ex(cov).info.eq(0).all()
+        cond = torch.linalg.cond(cov)
+        assert torch.isfinite(cond).all()
+
+        # Verify bounded gradients through MultivariateNormal log_prob.
+        logits = torch.zeros(32, 4, requires_grad=True)
+        means = torch.zeros(32, 4, 6, requires_grad=True)
+        dist = build_bounded_gmm(logits, means, scale_tril, agent.action_low, agent.action_high)
+        actions = dist.sample()
+        log_prob = dist.log_prob(actions)
+        assert torch.isfinite(log_prob).all()
+        (-log_prob.mean()).backward()
+        assert torch.isfinite(agent.covariance.head.weight.grad).all()
+

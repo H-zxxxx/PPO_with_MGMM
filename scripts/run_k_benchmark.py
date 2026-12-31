@@ -57,6 +57,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-ent-coef", type=float, default=0.0)
     parser.add_argument("--mi-samples", type=int, default=1)
     parser.add_argument("--eval-episodes", type=int, default=5)
+    parser.add_argument(
+        "--eval-deterministic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also evaluate each checkpoint deterministically (argmax component mean).",
+    )
     parser.add_argument("--output-dir", type=str, default="benchmarks")
     parser.add_argument("--tag", type=str, default=None)
     parser.add_argument("--no-cuda", action="store_true", default=False)
@@ -80,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Reuse existing per-run benchmark_metrics.json when train_returncode==0.",
+        help="Reuse existing per-run benchmark_metrics.json when train_returncode==0 (backfilling deterministic eval if missing).",
     )
     args = parser.parse_args()
     if args.workers < 1:
@@ -126,6 +132,53 @@ def summarize_returns(values: list[float], window: int = 20) -> dict:
     }
 
 
+def _run_eval_checkpoint(
+    *,
+    checkpoint: Path,
+    eval_episodes: int,
+    seed: int,
+    no_cuda: bool,
+    deterministic: bool,
+    log_path: Path,
+    env: dict[str, str],
+) -> dict:
+    eval_cmd = [
+        sys.executable,
+        str(ROOT / "eval.py"),
+        "--checkpoint",
+        str(checkpoint),
+        "--episodes",
+        str(eval_episodes),
+        "--seed",
+        str(1000 + seed),
+    ]
+    if deterministic:
+        eval_cmd.append("--deterministic")
+    if no_cuda:
+        eval_cmd.append("--no-cuda")
+    with log_path.open("w", encoding="utf-8") as log_handle:
+        eval_proc = subprocess.run(
+            eval_cmd,
+            cwd=str(ROOT),
+            env=env,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+    eval_text = log_path.read_text(encoding="utf-8", errors="replace")
+    mean_return = None
+    for line in eval_text.splitlines():
+        if line.startswith("mean_return="):
+            mean_return = float(line.split("=")[1].split()[0])
+    return {
+        "returncode": eval_proc.returncode,
+        "mean_return": mean_return,
+        "stdout_tail": eval_text[-1000:],
+        "stderr_tail": "",
+    }
+
+
 def run_one(
     *,
     env_id: str,
@@ -144,6 +197,7 @@ def run_one(
     weight_ent_coef: float,
     mi_samples: int,
     eval_episodes: int,
+    eval_deterministic: bool,
     output_dir: Path,
     no_cuda: bool,
     torch_num_threads: int | None,
@@ -155,10 +209,38 @@ def run_one(
     metrics_path = tb_dir / "benchmark_metrics.json"
     tb_dir.mkdir(parents=True, exist_ok=True)
 
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT)
+    if torch_num_threads is not None:
+        threads_str = str(torch_num_threads)
+        env["OMP_NUM_THREADS"] = threads_str
+        env["MKL_NUM_THREADS"] = threads_str
+        env["OPENBLAS_NUM_THREADS"] = threads_str
+        env["NUMEXPR_NUM_THREADS"] = threads_str
+
+    checkpoint = tb_dir / "mixppo.pt"
     if resume and metrics_path.exists():
         cached = json.loads(metrics_path.read_text(encoding="utf-8"))
         if cached.get("train_returncode") == 0:
-            print(f"[skip] {run_name}: reuse {metrics_path}", flush=True)
+            if (
+                not skip_eval
+                and eval_deterministic
+                and cached.get("eval_deterministic") is None
+                and checkpoint.exists()
+            ):
+                print(f"[backfill-det-eval] {run_name}", flush=True)
+                cached["eval_deterministic"] = _run_eval_checkpoint(
+                    checkpoint=checkpoint,
+                    eval_episodes=eval_episodes,
+                    seed=seed,
+                    no_cuda=no_cuda,
+                    deterministic=True,
+                    log_path=tb_dir / "eval_deterministic.log",
+                    env=env,
+                )
+                metrics_path.write_text(json.dumps(cached, indent=2), encoding="utf-8")
+            else:
+                print(f"[skip] {run_name}: reuse {metrics_path}", flush=True)
             return cached
 
     cmd = [
@@ -203,15 +285,6 @@ def run_one(
     if torch_num_threads is not None:
         cmd.extend(["--torch-num-threads", str(torch_num_threads)])
 
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(ROOT)
-    if torch_num_threads is not None:
-        threads_str = str(torch_num_threads)
-        env["OMP_NUM_THREADS"] = threads_str
-        env["MKL_NUM_THREADS"] = threads_str
-        env["OPENBLAS_NUM_THREADS"] = threads_str
-        env["NUMEXPR_NUM_THREADS"] = threads_str
-
     # train.py writes runs/{run_name} relative to CWD; keep artifacts under output_dir.
     train_log = tb_dir / "train.log"
     started = time.perf_counter()
@@ -240,42 +313,27 @@ def run_one(
         gmm_final[key] = series[-1][1] if series else None
 
     eval_stats = None
-    checkpoint = tb_dir / "mixppo.pt"
+    eval_det_stats = None
     if not skip_eval and proc.returncode == 0 and checkpoint.exists():
-        eval_cmd = [
-            sys.executable,
-            str(ROOT / "eval.py"),
-            "--checkpoint",
-            str(checkpoint),
-            "--episodes",
-            str(eval_episodes),
-            "--seed",
-            str(1000 + seed),
-        ]
-        if no_cuda:
-            eval_cmd.append("--no-cuda")
-        eval_log = tb_dir / "eval.log"
-        with eval_log.open("w", encoding="utf-8") as log_handle:
-            eval_proc = subprocess.run(
-                eval_cmd,
-                cwd=str(ROOT),
+        eval_stats = _run_eval_checkpoint(
+            checkpoint=checkpoint,
+            eval_episodes=eval_episodes,
+            seed=seed,
+            no_cuda=no_cuda,
+            deterministic=False,
+            log_path=tb_dir / "eval.log",
+            env=env,
+        )
+        if eval_deterministic:
+            eval_det_stats = _run_eval_checkpoint(
+                checkpoint=checkpoint,
+                eval_episodes=eval_episodes,
+                seed=seed,
+                no_cuda=no_cuda,
+                deterministic=True,
+                log_path=tb_dir / "eval_deterministic.log",
                 env=env,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                text=True,
-                check=False,
             )
-        eval_text = eval_log.read_text(encoding="utf-8", errors="replace")
-        mean_return = None
-        for line in eval_text.splitlines():
-            if line.startswith("mean_return="):
-                mean_return = float(line.split("=")[1].split()[0])
-        eval_stats = {
-            "returncode": eval_proc.returncode,
-            "mean_return": mean_return,
-            "stdout_tail": eval_text[-1000:],
-            "stderr_tail": "",
-        }
 
     result = {
         "env_id": env_id,
@@ -295,15 +353,18 @@ def run_one(
         "episode_count": len(returns),
         "mean_episode_length": statistics.fmean(lengths) if lengths else None,
         "eval": eval_stats,
+        "eval_deterministic": eval_det_stats,
         "run_dir": str(tb_dir),
         "stdout_tail": train_log_tail,
         "stderr_tail": "",
     }
     metrics_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    det_mean = eval_det_stats["mean_return"] if eval_det_stats else None
     print(
         f"[done] {run_name}: wall={wall_seconds:.1f}s "
-        f"first={return_stats['mean_first_window']} "
         f"last={return_stats['mean_last_window']} "
+        f"eval={eval_stats['mean_return'] if eval_stats else None} "
+        f"eval_det={det_mean} "
         f"eff_k={gmm_final.get('effective_k')} "
         f"mi={gmm_final.get('mutual_info')} "
         f"sps={result['sps_final']} rc={proc.returncode}",
@@ -343,6 +404,12 @@ def aggregate(rows: list[dict]) -> dict:
             for r in items
             if r.get("eval") and r["eval"].get("mean_return") is not None
         ]
+        eval_det_means = [
+            r["eval_deterministic"]["mean_return"]
+            for r in items
+            if r.get("eval_deterministic")
+            and r["eval_deterministic"].get("mean_return") is not None
+        ]
         gmm_summary = {}
         for key in GMM_DIAG_KEYS:
             vals = [
@@ -363,6 +430,8 @@ def aggregate(rows: list[dict]) -> dict:
             "train_improved_mean": statistics.fmean(improved) if improved else None,
             "eval_mean_return_mean": statistics.fmean(eval_means) if eval_means else None,
             "eval_mean_return_std": statistics.pstdev(eval_means) if len(eval_means) > 1 else 0.0,
+            "eval_deterministic_mean_return_mean": statistics.fmean(eval_det_means) if eval_det_means else None,
+            "eval_deterministic_mean_return_std": statistics.pstdev(eval_det_means) if len(eval_det_means) > 1 else 0.0,
             "gmm_final_mean": gmm_summary,
         }
     return summary
@@ -399,6 +468,7 @@ def main() -> None:
             weight_ent_coef=args.weight_ent_coef,
             mi_samples=args.mi_samples,
             eval_episodes=args.eval_episodes,
+            eval_deterministic=args.eval_deterministic,
             output_dir=output_dir,
             no_cuda=args.no_cuda,
             torch_num_threads=torch_threads,
