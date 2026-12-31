@@ -49,6 +49,8 @@ def build_agent(checkpoint: dict, device: torch.device) -> MixPPOAgent:
         action_high=np.asarray(checkpoint["action_high"]),
         num_components=int(config.get("num_components", 4)),
         initial_scale=float(config.get("initial_scale", 0.5)),
+        cov_type=str(config.get("cov_type", "full")),
+        state_dependent_cov=bool(config.get("state_dependent_cov", False)),
     ).to(device)
     agent.load_state_dict(checkpoint["model_state_dict"])
     agent.eval()
